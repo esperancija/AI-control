@@ -1,0 +1,16 @@
+[Unit]
+Description=ES3C40P Russian speech gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/audio-gateway
+ExecStart=%h/audio-gateway/.venv/bin/python -u %h/audio-gateway/gateway.py
+Environment=HF_HUB_OFFLINE=1
+Environment=OPENBLAS_NUM_THREADS=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

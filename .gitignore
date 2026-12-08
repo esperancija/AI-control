@@ -1,0 +1,12 @@
+/.toolchain/
+/backups/
+**/build/
+**/__pycache__/
+**/.venv/
+**/runtime/
+**/models/
+*.log
+.env
+.env.*
+.hermes.env
+*.key
