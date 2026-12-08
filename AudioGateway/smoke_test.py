@@ -31,6 +31,21 @@ with post(gateway+"/asr",bytes(32000),"application/octet-stream") as r:
     assert not json.load(r)["text"]
 print("Silence: empty transcript")
 
+# A quiet word at the first audio frame, followed by louder speech.
+def test_speech_pcm(text):
+    with post(gateway+"/tts",json.dumps({"text":text}).encode(),"application/json") as response:
+        return response.read()
+
+prefix = "Сначала"
+quiet = array.array("h",test_speech_pcm(prefix+"."))
+onset = next(i for i,sample in enumerate(quiet) if abs(sample)>150)
+quiet_pcm = array.array("h",(int(sample*0.06) for sample in quiet[onset:])).tobytes()
+loud_pcm = test_speech_pcm("Потом проверка звука.")
+with post(gateway+"/asr",quiet_pcm+bytes(1600)+loud_pcm,"application/octet-stream") as response:
+    recognized = json.load(response)["text"]
+    assert recognized.casefold().startswith(prefix.casefold()), repr(recognized)
+print("ASR: preserved the quiet first word")
+
 with opener.open(llm+"/v1/models", timeout=10) as r:
     model=json.load(r)["data"][0]["id"]
 payload={"model":model,"stream":True,"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":160,"chat_template_kwargs":{"enable_thinking":False}}
@@ -46,5 +61,3 @@ with post(llm+"/v1/chat/completions",json.dumps(payload).encode(),"application/j
             text.append(choice.get("delta",{}).get("content") or "")
 assert "ok" in "".join(text).lower(), repr(text)
 print("LLM SSE: HTTP 200, model returned", "".join(text))
-
-

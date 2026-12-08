@@ -43,15 +43,29 @@ def synthesize(synth, text):
     return np.clip(np.rint(resized * 32767), -32768, 32767).astype("<i2").tobytes()
 
 
+def level_utterance(audio):
+    """Raise quiet speech locally instead of scaling from the loudest word."""
+    frame_size = SAMPLE_RATE // 50
+    padded = np.pad(audio, (0, (-len(audio)) % frame_size))
+    frames = padded.reshape(-1, frame_size)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    padded_rms = np.pad(rms, (2, 2), mode="edge")
+    envelope = np.maximum.reduce([padded_rms[i:i + len(rms)] for i in range(5)])
+    gain = np.clip(0.085 / np.maximum(envelope, 0.001), 0.5, 16.0)
+    # Interpolate between block centres to avoid audible gain discontinuities.
+    positions = np.arange(len(gain)) * frame_size + frame_size / 2
+    per_sample = np.interp(np.arange(len(audio)), positions, gain).astype(np.float32)
+    return np.clip(audio * per_sample, -0.98, 0.98)
+
+
 def transcribe(asr, pcm):
     normalized = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
     if np.max(np.abs(normalized)) < 0.001:
         return ""
-    # Preserve consonants that occur at the first audio frame.
-    normalized = np.pad(normalized, (SAMPLE_RATE * 350 // 1000, SAMPLE_RATE * 200 // 1000))
+    # Push-to-talk already bounds the utterance. Keep quiet speech at the edges.
+    normalized = np.pad(level_utterance(normalized), (SAMPLE_RATE * 350 // 1000, SAMPLE_RATE * 200 // 1000))
     segments, _ = asr.transcribe(
-        normalized, language="ru", beam_size=5,
-        vad_filter=True, vad_parameters={"speech_pad_ms": 650, "min_speech_duration_ms": 100},
+        normalized, language="ru", beam_size=5, vad_filter=False,
         condition_on_previous_text=False,
     )
     return " ".join(segment.text.strip() for segment in segments).strip()

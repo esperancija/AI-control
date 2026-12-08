@@ -10,7 +10,7 @@
 | POST | /asr | PCM signed 16-bit little-endian, моно, 16000 Гц, до 30 с | JSON с полем text. Для тишины строка пустая |
 | POST | /tts | application/json, строка text от 1 до 1200 символов | application/octet-stream, PCM signed 16-bit little-endian, моно, 16000 Гц |
 
-Ответы содержат Content-Length. Для запросов требуется Content-Length. Модель речи использует faster-whisper large-v3-turbo, CPU INT8, язык ru, beam 5 и VAD. tiny-voca-ru используется через ONNX, голос F, с локальной моделью контекстных ударений FullStress. Выход TTS преобразуется из нативных 24 кГц в 16 кГц. Запись звука в файл на сервере не ведётся.
+Ответы содержат Content-Length. Для запросов требуется Content-Length. Модель речи использует faster-whisper large-v3-turbo, CPU INT8, язык ru и beam 5. Шлюз выравнивает громкость по коротким окнам и распознаёт всю запись без отсечения VAD, чтобы сохранить тихие слова в начале. tiny-voca-ru используется через ONNX, голос F, с локальной моделью контекстных ударений FullStress. Выход TTS преобразуется из нативных 24 кГц в 16 кГц. Запись звука в файл на сервере не ведётся.
 
 ## Повторное развёртывание
 

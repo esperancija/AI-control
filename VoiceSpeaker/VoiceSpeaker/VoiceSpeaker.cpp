@@ -148,10 +148,13 @@ bool i2cRead(int address, uint8_t reg, uint8_t *data, size_t count) {
 }
 
 #include "audio_ui.h"
+#include "recorder.h"
 
 bool initAudio() {
   i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   channel.auto_clear = true;
+  channel.dma_desc_num=12;
+  channel.dma_frame_num=CaptureBlockFrames;
   if (i2s_new_channel(&channel,&tx,&rx) != ESP_OK) return false;
   i2s_std_config_t config = {};
   config.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(Rate);
@@ -166,7 +169,7 @@ bool initAudio() {
     {0x05,0x00},{0x06,0x03},{0x07,0x00},{0x08,0xff},{0x09,0x0c},{0x0a,0x0c},
     {0x0d,0x01},{0x0e,0x02},{0x12,0x00},{0x13,0x10},
     {0x14,0x1a},{0x17,0xc8},{0x1c,0x6a},
-    {0x32,0x9a},{0x37,0x08}
+    {0x32,0x9a},{0x37,0x08},{0x44,0x10}
   };
   for (const auto &reg : regs) {
     Wire.beginTransmission(Codec);
@@ -181,27 +184,30 @@ void startCapture(bool diagnostic = false) {
   if (state==Listen || !audioOk || !recording || audioPage || queuedCapture) return;
   if (diagnostic && voiceBusy.load()) return;
   if (!diagnostic && WiFi.status() != WL_CONNECTED) { openSettings(); return; }
-  if (voiceBusy.load()) {
+  const uint32_t requested=micros();
+  const bool interrupt=voiceBusy.load();
+  if (interrupt) {
     if (!spareRecording) return;
     if (recording==voiceJob.pcm) {
       auto *previous=recording;
       recording=spareRecording;
       spareRecording=previous;
     }
-    cancelTransport();
+    cancelRequested.store(true);
     digitalWrite(Amp,HIGH);
-    Serial.println("INTERRUPT TO LISTEN");
   }
   diagnosticCapture=diagnostic;
-  samples = 0;
+  samples=0;
   voiceNotice.store(0);
-  if (i2s_channel_enable(rx)!=ESP_OK) {
+  if (!beginRecording(recording,requested)) {
+    if (interrupt) cancelTransport();
     Serial.println("ERROR RX");
     setState(Idle);
     return;
   }
   setState(Listen);
   Serial.println("LISTEN");
+  if (interrupt) cancelTransport();
 }
 
 void submitCapture() {
@@ -218,7 +224,8 @@ void submitCapture() {
 }
 
 void stopCapture() {
-  i2s_channel_disable(rx);
+  const auto stats=endRecording();
+  samples=stats.count;
   int peak=0;
   int64_t energy=0;
   for (int i=0;i<samples;++i) {
@@ -227,7 +234,9 @@ void stopCapture() {
     energy+=int64_t(sample)*sample;
   }
   const double rms=samples?sqrt(double(energy)/samples):0.0;
-  Serial.printf("MIC samples=%d peak=%d rms=%.1f\n",samples,peak,rms);
+  Serial.printf("MIC samples=%d peak=%d rms=%.1f first_us=%u capture_us=%u gap_us=%u overrun=%u errors=%u\n",
+    samples,peak,rms,unsigned(stats.firstUs),unsigned(stats.captureUs),unsigned(stats.maxGapUs),
+    unsigned(stats.overruns),stats.errors);
   if (diagnosticCapture || samples<Rate/5 || WiFi.status()!=WL_CONNECTED) { setState(Idle); return; }
   if (peak<12 || rms<2) { voiceNotice.store(1); setState(Idle); Serial.println("NO SPEECH"); return; }
   const int gain=max(1,min(16,19000/peak));
@@ -239,7 +248,7 @@ void stopCapture() {
 
 void cancelVoice() {
   if (state==Listen) {
-    i2s_channel_disable(rx);
+    endRecording();
     samples=0;
     voiceNotice.store(3);
     Serial.println("CANCELLED RECORDING");
@@ -367,7 +376,7 @@ void setup() {
   touchOk=i2cRead(Touch,2,&data,1);
   recording=static_cast<int16_t *>(heap_caps_malloc(MaxSamples*sizeof(int16_t),MALLOC_CAP_SPIRAM));
   spareRecording=static_cast<int16_t *>(heap_caps_malloc(MaxSamples*sizeof(int16_t),MALLOC_CAP_SPIRAM));
-  audioOk=initAudio();
+  audioOk=initAudio() && initRecorder();
   initAudioSettings();
   initLcd();
   updateLed(Idle);
@@ -394,18 +403,6 @@ void loop() {
   }
   pollTouch();
   pollMeter();
-  if (state==Listen) {
-    size_t read=0;
-    if (i2s_channel_read(rx,stereo,sizeof(stereo),&read,20)==ESP_OK || read) {
-      int left=0,right=0;
-      for (size_t i=0;i<read/4;++i) {
-        left+=abs(int(stereo[2*i]));
-        right+=abs(int(stereo[2*i+1]));
-      }
-      const int slot=right>left ? 1 : 0;
-      for (size_t i=0;i<read/4 && samples<MaxSamples;++i) recording[samples++]=stereo[2*i+slot];
-    }
-    if (samples>=MaxSamples || millis()-modeStart>=12500) stopCapture();
-  }
+  if (state==Listen && (!recordingActive.load() || millis()-modeStart>=12500)) stopCapture();
   delay(1);
 }
