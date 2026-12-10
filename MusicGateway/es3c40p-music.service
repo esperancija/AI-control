@@ -1,0 +1,12 @@
+[Unit]
+Description=ES3C40P network music player
+After=pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u %h/music-gateway/player.py
+Restart=on-failure
+RestartSec=8
+
+[Install]
+WantedBy=default.target

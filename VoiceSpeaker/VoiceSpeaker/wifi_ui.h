@@ -106,8 +106,54 @@ void paintSettings() {
 
 #include "dialogue_ui.h"
 
+String savedWifiSsid,savedWifiPassword;
+uint32_t wifiRetrySince=0;
+bool wifiRetryStarted=false;
+
+enum class WifiBadge { Offline, Retrying, Online };
+
+WifiBadge wifiBadge() {
+  if (WiFi.status()==WL_CONNECTED && !connecting) return WifiBadge::Online;
+  return connecting || wifiRetryStarted ? WifiBadge::Retrying : WifiBadge::Offline;
+}
+
+const char *wifiBadgeLabel(WifiBadge badge) {
+  switch (badge) {
+    case WifiBadge::Online: return "ONLINE";
+    case WifiBadge::Retrying: return "RETRY";
+    case WifiBadge::Offline: return "OFFLINE";
+  }
+  return "OFFLINE";
+}
+
+void paintWifiBadge(int x,int y) {
+  const WifiBadge badge=wifiBadge();
+  const uint16_t paper=wireColor(30,38,47);
+  const uint16_t ink=badge==WifiBadge::Online ? wireColor(137,231,207) :
+    badge==WifiBadge::Retrying ? wireColor(255,209,111) : wireColor(255,145,145);
+  rectangle(x,y,64,28,paper);
+  label(x+4,y+4,"WI-FI",wireColor(213,223,233),paper,1);
+  label(x+4,y+16,wifiBadgeLabel(badge),ink,paper,1);
+}
+
+void paintMusicWifi();
+
+constexpr int ModelShortcutX=327,ModelShortcutY=6,ModelShortcutW=48,ModelShortcutH=37;
+
+void paintModelShortcut() {
+  const uint16_t paper=keyBg(false), ink=wireColor(137,231,207);
+  const int x=ModelShortcutX, y=ModelShortcutY;
+  rectangle(x,y,ModelShortcutW,ModelShortcutH,paper);
+  rectangle(x+11,y+9,2,20,ink);
+  rectangle(x+11,y+27,27,2,ink);
+  rectangle(x+16,y+20,5,5,ink);
+  rectangle(x+23,y+15,5,10,ink);
+  rectangle(x+30,y+10,5,15,ink);
+}
+
 void paintHomeStatus() {
   paintGear();
+  paintModelShortcut();
   constexpr int stopX=Width-98;
   if (state!=Idle) {
     rectangle(stopX,6,39,39,wireColor(148,39,54));
@@ -121,11 +167,21 @@ void paintHomeStatus() {
   const char *status=names[state];
   if (state!=Idle && state!=Listen && !queuedCapture && cancelRequested.load() && voiceBusy.load()) status="STOPPING";
   else if (state==Idle && notice) status=notice==1?"NO SPEECH":notice==3?"CANCELLED":"VOICE ERROR";
-  label(12,17,WiFi.status()==WL_CONNECTED ? status : "SET UP WI-FI",fg(),bg());
-  label(328,19,useAgent?"AGENT":"MODEL",wireColor(130,192,255),bg(),1);
+  label(12,17,status,fg(),bg());
+  paintWifiBadge(193,10);
+  key(260,6,60,37,"Music",state==Idle,1);
+  rectangle(10,193,106,38,bg());
+  const ModelAvailability availability=modelMicStatus();
+  if (availability==ModelAvailability::Offline)
+    label(10,197,"MODEL OFFLINE",wireColor(255,145,145),bg(),1);
+  else if (availability==ModelAvailability::Busy)
+    label(22,197,"MODEL BUSY",wireColor(255,209,111),bg(),1);
+  label(42,216,useAgent?"AGENT":"MODEL",wireColor(130,192,255),bg(),1);
 }
 
 void showHome() {
+  musicPage=false;
+  modelPage=false;
   setupPage=false;
   menuPage=false;
   chatPage=false;
@@ -174,6 +230,7 @@ void showChat() {
 
 void resetChat() {
   clearHistory();
+  clearReplay();
   agentSession="";
   publishDialogue("",true);
 }
@@ -199,7 +256,7 @@ void openSettings() {
 void connectWifi(bool save) {
   if (ssid.isEmpty()) { wifiMessage="Enter SSID"; paintStatus(); return; }
   if (password.length() && password.length()<8) { wifiMessage="Password needs 8 characters"; paintStatus(); return; }
-  if (WiFi.status()==WL_CONNECTED) WiFi.disconnect(false,false,1000);
+  WiFi.disconnect(false,false,1000);
   WiFi.begin(ssid.c_str(),password.c_str());
   saveOnConnect=save;
   connecting=true;
@@ -209,24 +266,50 @@ void connectWifi(bool save) {
 }
 
 void pollWifi() {
+  const uint32_t now=millis();
   const wl_status_t status=WiFi.status();
-  if (connecting && status==WL_CONNECTED) {
-    connecting=false;
-    if (saveOnConnect) {
-      wifiPrefs.putString("ssid",ssid);
-      wifiPrefs.putString("pass",password);
+  if (status==WL_CONNECTED) {
+    wifiRetrySince=now;
+    wifiRetryStarted=false;
+    if (connecting || status!=lastWifi) {
+      const bool manualConnection=connecting;
+      connecting=false;
+      if (manualConnection && saveOnConnect) {
+        savedWifiSsid=ssid;
+        savedWifiPassword=password;
+        wifiPrefs.putString("ssid",savedWifiSsid);
+        wifiPrefs.putString("pass",savedWifiPassword);
+      }
+      wifiMessage=WiFi.localIP().toString();
+      Serial.printf("WIFI CONNECTED %s\n",wifiMessage.c_str());
+      if (manualConnection && setupPage) showHome();
+      else if (setupPage) paintStatus();
     }
-    wifiMessage=WiFi.localIP().toString();
-    Serial.printf("WIFI CONNECTED %s\n",wifiMessage.c_str());
-    showHome();
-  } else if (connecting && millis()-connectingSince>=22000) {
-    connecting=false;
+  } else if (connecting) {
+    if (now-connectingSince>=22000) {
+      connecting=false;
+      WiFi.disconnect(false);
+      wifiRetrySince=now;
+      wifiRetryStarted=false;
+      wifiMessage="Connection failed. Try again.";
+      if (setupPage) paintStatus();
+      Serial.println("ERROR WIFI");
+    }
+  } else if (!savedWifiSsid.isEmpty() && now-wifiRetrySince>=(wifiRetryStarted?25000u:3000u)) {
+    wifiRetrySince=now;
+    wifiRetryStarted=true;
     WiFi.disconnect(false);
-    wifiMessage="Connection failed. Try again.";
-    openSettings();
-    Serial.println("ERROR WIFI");
+    WiFi.begin(savedWifiSsid.c_str(),savedWifiPassword.c_str());
+    Serial.println("WIFI AUTO RETRY");
   }
-  if (status!=lastWifi && !connecting && !setupPage && !audioPage && !menuPage && !chatPage) paintHomeStatus();
+  static WifiBadge previousBadge=WifiBadge::Offline;
+  const WifiBadge badge=wifiBadge();
+  if (badge!=previousBadge) {
+    if (modelPage) paintWifiBadge(333,7);
+    else if (musicPage) paintMusicWifi();
+    else if (!setupPage && !audioPage && !menuPage && !chatPage) paintHomeStatus();
+    previousBadge=badge;
+  }
   lastWifi=status;
 }
 
@@ -259,18 +342,19 @@ void settingsTouch(int x,int y) {
 void initWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
   chatPrefs.begin("voice-chat",false);
   continueChat=chatPrefs.getBool("continue",true);
   useAgent=chatPrefs.getBool("agent",false);
   agentKey=chatPrefs.getString("agent_key","");
   wifiPrefs.begin("voice-wifi",false);
-  ssid=wifiPrefs.getString("ssid","");
-  password=wifiPrefs.getString("pass","");
-  if (ssid.isEmpty()) openSettings();
+  savedWifiSsid=ssid=wifiPrefs.getString("ssid","");
+  savedWifiPassword=password=wifiPrefs.getString("pass","");
+  if (savedWifiSsid.isEmpty()) openSettings();
   else {
     showHome();
-    connectWifi(false);
+    wifiRetrySince=millis();
+    wifiRetryStarted=true;
+    WiFi.begin(savedWifiSsid.c_str(),savedWifiPassword.c_str());
   }
 }
-

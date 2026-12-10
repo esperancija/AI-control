@@ -9,7 +9,18 @@ constexpr char SpeechBase[] = "http://192.168.254.117:8090";
 constexpr char ModelBase[] = "http://192.168.254.240:8081";
 constexpr char ModelId[] = "IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF";
 std::atomic<int> requestedState{-1};
-std::atomic<bool> voiceBusy{false};
+std::atomic<bool> voiceBusy{false},replayAvailable{false};
+String replayReply;
+int16_t *replayPcm;
+int replayBytes;
+
+void clearReplay() {
+  replayAvailable.store(false);
+  replayReply="";
+  free(replayPcm);
+  replayPcm=nullptr;
+  replayBytes=0;
+}
 std::atomic<int> voiceNotice{0};
 std::atomic<bool> cancelRequested{false};
 bool continueChat=true, useAgent=false;
@@ -95,12 +106,23 @@ private:
 };
 enum Timing { TotalTime, AsrTime, PrefillTime, AnswerTime, TtsTime, AudioTime, TimingCount };
 std::atomic<int32_t> timings[TimingCount] = {-1,-1,-1,-1,-1,-1};
-std::atomic<uint32_t> timingStart{0};
+std::atomic<uint32_t> timingStart{0},asrStart{0},prefillStart{0};
 std::atomic<bool> estimatedPrefill{false};
 
+int32_t visibleTiming(int metric,uint32_t now) {
+  const int32_t result=timings[metric].load();
+  if (result>=0) return result;
+  uint32_t start=0;
+  if (metric==TotalTime) start=timingStart.load();
+  else if (metric==AsrTime) start=asrStart.load();
+  else if (metric==PrefillTime) start=prefillStart.load();
+  return start ? max(int32_t(0),int32_t(now-start)) : -1;
+}
+
 void logTimings() {
+  const uint32_t now=millis();
   Serial.printf("TIMINGS total=%ld asr=%ld prefill=%ld answer=%ld tts=%ld audio=%ld estimated=%d\n",
-    long(timings[TotalTime].load()),long(timings[AsrTime].load()),long(timings[PrefillTime].load()),
+    long(visibleTiming(TotalTime,now)),long(visibleTiming(AsrTime,now)),long(visibleTiming(PrefillTime,now)),
     long(timings[AnswerTime].load()),long(timings[TtsTime].load()),long(timings[AudioTime].load()),
     estimatedPrefill.load());
 }
@@ -189,6 +211,7 @@ private:
         firstToken=millis();
         estimatedPrefill.store(true);
         timings[PrefillTime].store(firstToken-modelStart);
+        prefillStart.store(0);
         phase(Answer);
       }
       if (text.length() + strlen(content) <= 8192) text += content;
@@ -276,8 +299,9 @@ String askModel(const String &question) {
   char *json = cJSON_PrintUnformatted(request);
   cJSON_Delete(request);
   if (!json) return {};
-  phase(Prefill);
   const uint32_t modelStart=millis();
+  prefillStart.store(modelStart);
+  phase(Prefill);
   const int status = http.POST(reinterpret_cast<uint8_t *>(json), strlen(json));
   cJSON_free(json);
   if (cancelRequested.load()) return {};
@@ -290,7 +314,39 @@ String askModel(const String &question) {
   return sink.text;
 }
 
-bool synthesizeOnce(const String &text,uint32_t start,bool &retry) {
+bool playPcm(const int16_t *pcm,int count) {
+  phase(Speak);
+  bool ok=!cancelRequested.load();
+  int16_t frames[512]={};
+  if (ok) {
+    digitalWrite(Amp,LOW);
+    // Keep actual speech behind the amplifier start-up and the DMA queue.
+    constexpr int leadFrames=Rate*180/1000;
+    for (int offset=0;offset<leadFrames && ok && !cancelRequested.load();offset+=256) {
+      const size_t bytes=min(256,leadFrames-offset)*sizeof(int16_t)*2;
+      size_t written=0;
+      ok=i2s_channel_write(tx,frames,bytes,&written,300)==ESP_OK && written==bytes;
+    }
+  }
+  for (int start=0;start<count/2 && ok && !cancelRequested.load();start+=256) {
+    const int n=min(256,count/2-start);
+    for (int i=0;i<n;++i) frames[2*i]=frames[2*i+1]=pcm[start+i];
+    size_t written=0;
+    const esp_err_t error=i2s_channel_write(tx,frames,n*4,&written,300);
+    if (error!=ESP_OK || written!=size_t(n*4)) {
+      Serial.printf("ERROR I2S %s bytes=%u offset=%d\n",esp_err_to_name(error),unsigned(written),start);
+      ok=false;
+    }
+  }
+  ok=ok && !cancelRequested.load();
+  if (ok) delay(155);
+  ok=ok && !cancelRequested.load();
+  digitalWrite(Amp,HIGH);
+  if (ok) Serial.printf("DONE PCM %d\n",count);
+  return ok;
+}
+
+bool synthesizeOnce(const String &text,uint32_t start,bool &retry,bool measure) {
   VoiceClient client;
   HTTPClient http;
   const char *headers[] = {"Content-Type"};
@@ -325,48 +381,38 @@ bool synthesizeOnce(const String &text,uint32_t start,bool &retry) {
   http.end();
   if (cancelRequested.load()) { free(pcm); return false; }
   if (received!=count) { retry=true; free(pcm); Serial.printf("ERROR PCM %d/%d\n",received,count); return false; }
-  timings[TtsTime].store(millis()-start);
-  timings[AudioTime].store(uint64_t(count)*1000/(Rate*2));
+  if (measure) {
+    timings[TtsTime].store(millis()-start);
+    timings[AudioTime].store(uint64_t(count)*1000/(Rate*2));
+  }
   Serial.printf("PCM LOADED %d\n",count);
-  phase(Speak);
-  bool ok=!cancelRequested.load();
-  int16_t frames[512]={};
-  if (ok) {
-    digitalWrite(Amp,LOW);
-    // Keep actual speech behind the amplifier start-up and the DMA queue.
-    constexpr int leadFrames=Rate*180/1000;
-    for (int offset=0;offset<leadFrames && ok && !cancelRequested.load();offset+=256) {
-      const size_t bytes=min(256,leadFrames-offset)*sizeof(int16_t)*2;
-      size_t written=0;
-      ok=i2s_channel_write(tx,frames,bytes,&written,300)==ESP_OK && written==bytes;
-    }
-  }
-  for (int start=0;start<count/2 && ok && !cancelRequested.load();start+=256) {
-    const int n=min(256,count/2-start);
-    for (int i=0;i<n;++i) frames[2*i]=frames[2*i+1]=pcm[start+i];
-    size_t written=0;
-    const esp_err_t error=i2s_channel_write(tx,frames,n*4,&written,300);
-    if (error!=ESP_OK || written!=size_t(n*4)) {
-      Serial.printf("ERROR I2S %s bytes=%u offset=%d\n",esp_err_to_name(error),unsigned(written),start);
-      ok=false;
-    }
-  }
-  free(pcm);
-  ok=ok && !cancelRequested.load();
-  if (ok) delay(155);
-  ok=ok && !cancelRequested.load();
-  digitalWrite(Amp,HIGH);
-  if (ok) Serial.printf("DONE PCM %d\n",count);
-  return ok;
+  free(replayPcm);
+  replayPcm=pcm;
+  replayBytes=count;
+  return playPcm(pcm,count);
 }
 
-bool synthesize(const String &text) {
+bool synthesize(const String &text,bool measure=true) {
   const uint32_t start=millis();
   bool retry=false;
-  if (synthesizeOnce(text,start,retry)) return true;
+  if (synthesizeOnce(text,start,retry,measure)) return true;
   if (!retry || cancelRequested.load()) return false;
   Serial.println("RETRY TTS");
-  return synthesizeOnce(text,start,retry);
+  return synthesizeOnce(text,start,retry,measure);
+}
+
+void replayTask(void *) {
+  const bool cached=replayPcm && replayBytes>0;
+  Serial.println(cached?"REPLAY CACHE":"REPLAY TTS");
+  const auto savedSleep=WiFi.getSleep();
+  if (!cached) WiFi.setSleep(false);
+  const bool ok=cached ? playPcm(replayPcm,replayBytes) : synthesize(replayReply,false);
+  if (!cached) WiFi.setSleep(savedSleep);
+  if (cancelRequested.load()) voiceNotice.store(3);
+  else if (!ok) voiceNotice.store(2);
+  phase(Idle);
+  voiceBusy.store(false);
+  vTaskDelete(nullptr);
 }
 
 void voiceTask(void *arg) {
@@ -374,15 +420,26 @@ void voiceTask(void *arg) {
   WiFi.setSleep(false);
   const VoiceJob job=arg?*static_cast<VoiceJob *>(arg):VoiceJob{};
   for (auto &value:timings) value.store(-1);
+  asrStart.store(0);
+  prefillStart.store(0);
   estimatedPrefill.store(false);
   const uint32_t start=millis();
   timingStart.store(start);
+  if (job.count) asrStart.store(start);
   const String question=cancelRequested.load() ? String() : job.count ? recognize(job.pcm,job.count) : String("Сколько будет два плюс два?");
-  if (job.count) timings[AsrTime].store(millis()-start);
+  if (job.count) {
+    timings[AsrTime].store(millis()-start);
+    asrStart.store(0);
+  }
   if (!cancelRequested.load() && !question.isEmpty()) {
     publishDialogue(question,true);
     const String reply=askModel(question);
     if (!cancelRequested.load()) {
+      if (!reply.isEmpty()) {
+        clearReplay();
+        replayReply=reply;
+        replayAvailable.store(true);
+      }
       const bool played=!reply.isEmpty() && synthesize(reply);
       if (!cancelRequested.load()) {
         if (played && continueChat && !useAgent) rememberTurn(question,reply);
@@ -402,6 +459,7 @@ void voiceTask(void *arg) {
   }
   timings[TotalTime].store(millis()-start);
   timingStart.store(0);
+  prefillStart.store(0);
   WiFi.setSleep(savedSleep);
   logTimings();
   phase(Idle);

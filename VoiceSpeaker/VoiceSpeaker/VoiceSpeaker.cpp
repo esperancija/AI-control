@@ -5,14 +5,16 @@
 #include <esp_heap_caps.h>
 #include <initializer_list>
 
-constexpr int Width = 480, Height = 320, Rate = 16000, MaxSamples = 12 * Rate;
+constexpr int Width=480, Height=320, Rate=16000;
+constexpr int MaxCaptureSeconds=30, MaxSamples=MaxCaptureSeconds*Rate;
+constexpr uint32_t CaptureWatchdogMs=MaxCaptureSeconds*1000u+500;
 constexpr int Amp = 1, Backlight = 45, Led = 42, Touch = 0x38, Codec = 0x18;
 enum State { Idle, Listen, Prefill, Answer, Speak };
 constexpr int MicX=62, MicY=133, MicRadius=47;
 struct Color { uint8_t r, g, b; };
 const Color colors[] = {{0,5,20}, {0,20,2}, {24,10,0}, {18,0,20}, {0,20,24}};
 State state = Idle;
-bool audioOk, touchOk, touching, audioPage;
+bool audioOk, touchOk, touching, audioPage, musicPage, modelPage;
 i2s_chan_handle_t tx, rx;
 int16_t *recording,*spareRecording;
 struct VoiceJob { const int16_t *pcm; int count; };
@@ -98,11 +100,28 @@ bool micIcon(int x, int y) {
       || (abs(x) <= 18 && abs(y-44) <= 3);
 }
 
+extern bool useAgent;
+enum class ModelAvailability { Ready, Busy, Offline };
+ModelAvailability remoteModelAvailability=ModelAvailability::Offline;
+
+ModelAvailability modelMicStatus() {
+  if (useAgent || state==Listen || state==Speak) return ModelAvailability::Ready;
+  if (remoteModelAvailability==ModelAvailability::Offline) return ModelAvailability::Offline;
+  return state==Prefill || state==Answer ? ModelAvailability::Busy : remoteModelAvailability;
+}
+
+bool modelBlocksMic() {
+  return modelMicStatus()!=ModelAvailability::Ready;
+}
+
 void paint(bool full) {
   constexpr int X = MicX, Y = MicY;
   const Color c = colors[state];
   const uint16_t background = wireColor(12,16,24), ink = wireColor(238,245,255);
-  const uint16_t button = wireColor(12+7*c.r,20+6*c.g,34+6*c.b);
+  const ModelAvailability availability=modelMicStatus();
+  const bool blocked=availability!=ModelAvailability::Ready;
+  const uint16_t button=availability==ModelAvailability::Offline?wireColor(106,33,45):
+    blocked?wireColor(106,54,30):wireColor(12+7*c.r,20+6*c.g,34+6*c.b);
   const int top=full?0:Y-MicRadius, bottom=full?Height-1:Y+MicRadius;
   const int left=full?0:X-MicRadius, right=full?Width-1:X+MicRadius;
   uint16_t row[Width];
@@ -114,7 +133,10 @@ void paint(bool full) {
   for (int y=top; y<=bottom; ++y) {
     for (int x=left; x<=right; ++x) {
       const int dx=x-X, dy=y-Y;
-      const bool icon=state==Listen ? abs(dx)<=15 && abs(dy)<=15 : micIcon(dx*2,dy*2);
+      const bool unavailable=abs(dx)<=17 && abs(dy)<=17 &&
+        (abs(dx-dy)<=2 || abs(dx+dy)<=2);
+      const bool icon=blocked?unavailable:
+        state==Listen ? abs(dx)<=15 && abs(dy)<=15 : micIcon(dx*2,dy*2);
       row[x-left]=icon?ink:dx*dx+dy*dy<=MicRadius*MicRadius?button:background;
     }
     SPI.writeBytes(reinterpret_cast<uint8_t *>(row),(right-left+1)*2);
@@ -124,6 +146,8 @@ void paint(bool full) {
 
 #include "voice_net.h"
 #include "wifi_ui.h"
+#include "music_ui.h"
+#include "model_status_ui.h"
 
 void updateLed(State value) {
   const Color c = colors[value];
@@ -135,7 +159,7 @@ void setState(State value) {
   state = value;
   modeStart = millis();
   updateLed(value);
-  if (!setupPage && !audioPage && !menuPage && !chatPage) { paint(false); paintHomeStatus(); }
+  if (!setupPage && !audioPage && !menuPage && !chatPage && !musicPage && !modelPage) { paint(false); paintHomeStatus(); paintReplayButton(); }
 }
 
 bool i2cRead(int address, uint8_t reg, uint8_t *data, size_t count) {
@@ -180,8 +204,8 @@ bool initAudio() {
   return true;
 }
 
-void startCapture(bool diagnostic = false) {
-  if (state==Listen || !audioOk || !recording || audioPage || queuedCapture) return;
+void startCapture(bool diagnostic=false,bool autoEnd=true) {
+  if ((!diagnostic && modelBlocksMic()) || state==Listen || !audioOk || !recording || audioPage || musicPage || modelPage || queuedCapture) return;
   if (diagnostic && voiceBusy.load()) return;
   if (!diagnostic && WiFi.status() != WL_CONNECTED) { openSettings(); return; }
   const uint32_t requested=micros();
@@ -199,7 +223,7 @@ void startCapture(bool diagnostic = false) {
   diagnosticCapture=diagnostic;
   samples=0;
   voiceNotice.store(0);
-  if (!beginRecording(recording,requested)) {
+  if (!beginRecording(recording,requested,autoEnd)) {
     if (interrupt) cancelTransport();
     Serial.println("ERROR RX");
     setState(Idle);
@@ -216,7 +240,7 @@ void submitCapture() {
   voiceNotice.store(0);
   cancelRequested.store(false);
   voiceBusy.store(true);
-  if (xTaskCreate(voiceTask,"voice",12288,&voiceJob,2,nullptr)!=pdPASS) {
+  if (xTaskCreatePinnedToCore(voiceTask,"voice",12288,&voiceJob,2,nullptr,0)!=pdPASS) {
     voiceBusy.store(false);
     setState(Idle);
     Serial.println("ERROR TASK");
@@ -234,9 +258,11 @@ void stopCapture() {
     energy+=int64_t(sample)*sample;
   }
   const double rms=samples?sqrt(double(energy)/samples):0.0;
-  Serial.printf("MIC samples=%d peak=%d rms=%.1f first_us=%u capture_us=%u gap_us=%u overrun=%u errors=%u\n",
+  Serial.printf("MIC samples=%d peak=%d rms=%.1f first_us=%u capture_us=%u gap_us=%u overrun=%u errors=%u speech_frames=%d last_speech_ms=%d\n",
     samples,peak,rms,unsigned(stats.firstUs),unsigned(stats.captureUs),unsigned(stats.maxGapUs),
-    unsigned(stats.overruns),stats.errors);
+    unsigned(stats.overruns),stats.errors,stats.speechFrames,stats.lastSpeechMs);
+  if (stats.pause) Serial.println("ENDPOINT PAUSE");
+  else if (samples==MaxSamples) Serial.println("ENDPOINT LIMIT");
   if (diagnosticCapture || samples<Rate/5 || WiFi.status()!=WL_CONNECTED) { setState(Idle); return; }
   if (peak<12 || rms<2) { voiceNotice.store(1); setState(Idle); Serial.println("NO SPEECH"); return; }
   const int gain=max(1,min(16,19000/peak));
@@ -261,21 +287,53 @@ void cancelVoice() {
   } else if (voiceBusy.load()) {
     cancelTransport();
     digitalWrite(Amp,HIGH);
-    if (!setupPage && !audioPage && !menuPage && !chatPage) paintHomeStatus();
+    if (!setupPage && !audioPage && !menuPage && !chatPage && !musicPage && !modelPage) paintHomeStatus();
   }
 }
 
+void startReplay() {
+  if (state!=Idle || voiceBusy.load() || !audioOk || !replayAvailable.load()) return;
+  if (!replayPcm && WiFi.status()!=WL_CONNECTED) return;
+  voiceNotice.store(0);
+  cancelRequested.store(false);
+  voiceBusy.store(true);
+  setState(Speak);
+  if (xTaskCreatePinnedToCore(replayTask,"replay",12288,nullptr,2,nullptr,0)!=pdPASS) {
+    voiceBusy.store(false);
+    voiceNotice.store(2);
+    setState(Idle);
+  }
+}
+
+// USB diagnostics can feed a held arrow through the same touch dispatcher.
+uint32_t musicTestSince=0;
+int musicTestDuration=0,musicTestX=0;
+
 void pollTouch() {
-  if (millis()-lastTouch < 30) return;
-  lastTouch = millis();
-  uint8_t data[5];
-  if (!i2cRead(Touch,2,data,sizeof(data))) return;
-  const bool down = (data[0] & 15) && data[1] >> 6 != 1;
-  if (down && !touching) {
+  const uint32_t now=millis();
+  if (now-lastTouch < 30) return;
+  lastTouch=now;
+  bool down;
+  int x=0,y=0;
+  if (musicPage && musicTestDuration) {
+    down=now-musicTestSince<uint32_t(musicTestDuration);
+    x=musicTestX;
+    y=300;
+    if (!down) musicTestDuration=0;
+  } else {
+    uint8_t data[5];
+    if (!i2cRead(Touch,2,data,sizeof(data))) return;
     const int nativeX=((data[1]&15)<<8)|data[2], nativeY=((data[3]&15)<<8)|data[4];
-    if (nativeX>=Height || nativeY>=Width) return;
-    const int x=nativeY,y=Height-1-nativeX;
-    if (audioPage) audioTouch(x,y);
+    down=(data[0]&15) && data[1]>>6!=1 && nativeX<Height && nativeY<Width;
+    x=nativeY;
+    y=Height-1-nativeX;
+  }
+  const bool pressed=down && !touching;
+  trackMusicScroll(musicPage && down,musicPage && pressed,x,y,now);
+  if (pressed) {
+    if (modelPage) touchModelStatus(x,y);
+    else if (musicPage) touchMusic(x,y);
+    else if (audioPage) audioTouch(x,y);
     else if (setupPage) settingsTouch(x,y);
     else if (chatPage) chatTouch(x,y);
     else if (menuPage) {
@@ -284,8 +342,12 @@ void pollTouch() {
       else if (x>=28 && x<Width-28 && y>=138 && y<194 && audioOk) showAudio();
       else if (x>=28 && x<Width-28 && y>=206 && y<262 && state==Idle && !voiceBusy.load()) showChat();
     }
+    else if (state==Idle && !voiceBusy.load() && y<49 && x>=260 && x<320) showMusic();
+    else if (state!=Listen && x>=ModelShortcutX && x<ModelShortcutX+ModelShortcutW &&
+             y>=ModelShortcutY && y<ModelShortcutY+ModelShortcutH) showModelStatus();
     else if (state!=Idle && y<49 && x>=Width-103 && x<Width-55) cancelVoice();
     else if ((state==Idle || state==Speak) && y<49 && x>=Width-55) showMenu();
+    else if (x>=ReplayX && x<ReplayX+ReplayWidth && y>=ReplayY && y<ReplayY+ReplayHeight) startReplay();
     else if (y>=228 && y<261 && x>=Width-118) scrollDialogue(x>=Width-62?1:-1);
     else if (abs(x-MicX)<=MicRadius && abs(y-MicY)<=MicRadius) {
       if (state==Listen) stopCapture();
@@ -295,18 +357,71 @@ void pollTouch() {
   touching = down;
 }
 
+// USB-only diagnostic. Feed a known 16 kHz PCM stream to the same detector.
+void testVoicePause(int frames) {
+  if (state!=Idle || voiceBusy.load() || frames<1 || frames>1500) return;
+  VoicePause endpoint(true);
+  if (!endpoint.available()) { Serial.println("VAD UNAVAILABLE"); return; }
+  int16_t block[VoicePause::FrameSamples];
+  int stoppedAt=0;
+  Serial.println("VAD READY");
+  for (int i=1;i<=frames;++i) {
+    if (Serial.readBytes(reinterpret_cast<char *>(block),sizeof(block))!=sizeof(block)) {
+      Serial.println("VAD INCOMPLETE");
+      return;
+    }
+    if (!stoppedAt && endpoint.push(block,VoicePause::FrameSamples)) stoppedAt=i*VoicePause::FrameMs;
+    Serial.println("VAD FRAME");
+  }
+  Serial.printf("VAD RESULT stop_ms=%d last_speech_ms=%d speech_frames=%d\n",
+    stoppedAt,endpoint.lastSpeechMs(),endpoint.speechFrames());
+}
+
 void command(const char *cmd) {
   if (!strcmp(cmd,"PING")) Serial.printf("READY audio=%d touch=%d psram=%u wifi=%d\n",audioOk,touchOk,ESP.getPsramSize(),WiFi.status()==WL_CONNECTED);
+  else if (!strcmp(cmd,"WIFI STATUS")) Serial.printf("WIFI BADGE %s\n",wifiBadgeLabel(wifiBadge()));
+  else if (!strcmp(cmd,"WIFI DROP") && WiFi.status()==WL_CONNECTED &&
+           !connecting && !savedWifiSsid.isEmpty() && state==Idle && !voiceBusy.load()) {
+    WiFi.disconnect(false);
+    Serial.println("WIFI TEST DROP");
+  }
   else if (!strcmp(cmd,"START") && !setupPage) startCapture();
-  else if (!strcmp(cmd,"MIC")) startCapture(true);
+  else if (!strcmp(cmd,"MIC")) startCapture(true,false);
+  else if (!strcmp(cmd,"MIC AUTO")) startCapture(true,true);
+  else if (!strncmp(cmd,"VADTEST ",8)) testVoicePause(atoi(cmd+8));
+  else if (!strcmp(cmd,"MODEL OCCUPANCY")) Serial.printf("MODEL OCCUPANCY state=%s blocked=%d\n",
+    modelMicStatus()==ModelAvailability::Offline?"OFFLINE":modelBlocksMic()?"BUSY":"READY",modelBlocksMic());
+  else if (!strcmp(cmd,"MODEL SCREEN") && state==Idle && !voiceBusy.load() && !audioPage && !setupPage && !musicPage && !menuPage && !chatPage && !modelPage) showModelStatus();
+  else if (!strcmp(cmd,"MODEL STATUS")) Serial.printf("MODEL STATUS %s | %s | %s | %s\n",modelLines[0].c_str(),modelLines[3].c_str(),modelLines[8].c_str(),modelLines[17].c_str());
+  else if (!strcmp(cmd,"HOME") && modelPage) showHome();
+  else if (!strcmp(cmd,"MUSIC") && state==Idle && !voiceBusy.load() && !audioPage && !setupPage && !menuPage && !chatPage && !modelPage) showMusic();
+  else if (!strcmp(cmd,"MUSIC HEAP")) Serial.printf("MUSIC HEAP free=%u min=%u\n",ESP.getFreeHeap(),ESP.getMinFreeHeap());
+  else if (!strncmp(cmd,"MUSIC HOLD ",11) && musicPage) {
+    int x,duration;
+    if (sscanf(cmd+11,"%d %d",&x,&duration)==2 && musicScrollDirection(x,300) &&
+        duration>0 && duration<=8000 && !touching) {
+      musicTestX=x;
+      musicTestDuration=duration;
+      musicTestSince=millis();
+    }
+  }
+  else if (!strncmp(cmd,"MUSIC TAP ",10) && musicPage) {
+    int x,y;
+    if (sscanf(cmd+10,"%d %d",&x,&y)==2 && x>=0 && x<Width && y>=0 && y<Height) touchMusic(x,y);
+  }
+  else if (!strcmp(cmd,"MUSIC STATUS")) Serial.printf("MUSIC tracks=%d index=%d paused=%d offset=%d volume=%d pending=%d error=%s\n",
+    currentMusic.total,currentMusic.index,currentMusic.paused,currentMusic.offset,currentMusic.volume,musicQueueCount+musicCommandInFlight,
+    musicCommandError.isEmpty()?currentMusic.error.c_str():musicCommandError.c_str());
+  else if (!strcmp(cmd,"HOME") && musicPage) showHome();
   else if (!strcmp(cmd,"AUDIO")) logAudioSettings();
-  else if (!strcmp(cmd,"METER") && !setupPage && !audioPage && state==Idle) showAudio();
+  else if (!strcmp(cmd,"METER") && !setupPage && !audioPage && !musicPage && state==Idle) showAudio();
   else if (!strcmp(cmd,"HOME") && audioPage) closeAudio();
   else if (!strcmp(cmd,"CANCEL")) cancelVoice();
+  else if (!strcmp(cmd,"REPLAY")) startReplay();
   else if (!strcmp(cmd,"BACKEND")) Serial.printf("BACKEND %s paired=%d\n",useAgent?"AGENT":"MODEL",!agentKey.isEmpty());
   else if ((!strcmp(cmd,"USE AGENT") || !strcmp(cmd,"USE MODEL")) && state==Idle && !voiceBusy.load()) {
     saveRequestType(!strcmp(cmd,"USE AGENT"));
-    if (!setupPage && !audioPage && !menuPage && !chatPage) paintHomeStatus();
+    if (!setupPage && !audioPage && !menuPage && !chatPage && !musicPage && !modelPage) { paint(false); paintHomeStatus(); }
     Serial.printf("BACKEND %s\n",useAgent?"AGENT":"MODEL");
   }
   else if (!strncmp(cmd,"AGENTKEY ",9) && strlen(cmd+9)==32 && strspn(cmd+9,"0123456789abcdef")==32
@@ -333,7 +448,10 @@ void command(const char *cmd) {
     const uint8_t orientation=readLcdRegister(0x0b), format=readLcdRegister(0x0c);
     Serial.printf("LCD %dx%d madctl=%02x colmod=%02x\n",Width,Height,orientation,format);
   }
-  else if (!strcmp(cmd,"TIMINGS")) logTimings();
+  else if (!strcmp(cmd,"TIMINGS")) {
+    if (state==Listen) Serial.printf("REC %u ms\n",unsigned(millis()-modeStart));
+    logTimings();
+  }
   else if (!strcmp(cmd,"UI")) Serial.printf("UI %dx%d question=%u answer=%u lines=%d\n",Width,Height,
       unsigned(screenQuestion.length()),unsigned(screenAnswer.length()),dialogueLines);
   else if (!strncmp(cmd,"VOL ",4) && audioOk) {
@@ -350,7 +468,7 @@ void command(const char *cmd) {
     voiceNotice.store(0);
     cancelRequested.store(false);
     setState(Prefill);
-    if (xTaskCreate(voiceTask,"voice",12288,nullptr,2,nullptr)!=pdPASS) {
+    if (xTaskCreatePinnedToCore(voiceTask,"voice",12288,nullptr,2,nullptr,0)!=pdPASS) {
       voiceBusy.store(false);
       setState(Idle);
     }
@@ -388,6 +506,8 @@ void setup() {
 void loop() {
   pollWifi();
   pollDialogue();
+  pollMusic();
+  pollModelStatus();
   static uint32_t timingPaintAt=0;
   if (millis()-timingPaintAt>=180) {
     timingPaintAt=millis();
@@ -403,6 +523,6 @@ void loop() {
   }
   pollTouch();
   pollMeter();
-  if (state==Listen && (!recordingActive.load() || millis()-modeStart>=12500)) stopCapture();
+  if (state==Listen && (!recordingActive.load() || millis()-modeStart>=CaptureWatchdogMs)) stopCapture();
   delay(1);
 }

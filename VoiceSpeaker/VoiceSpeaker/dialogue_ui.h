@@ -68,6 +68,12 @@ void layoutParagraph(const String &text,uint16_t ink,int &line) {
   }
 }
 
+constexpr int ReplayX=Width-213, ReplayY=230, ReplayWidth=93, ReplayHeight=29;
+
+void paintReplayButton() {
+  key(ReplayX,ReplayY,ReplayWidth,ReplayHeight,"REPLAY",state==Idle && replayAvailable.load(),1);
+}
+
 void paintDialogue() {
   rectangle(DialogueX-8,DialogueY-5,Width-DialogueX,176,wireColor(19,25,36));
   int line=0;
@@ -82,6 +88,7 @@ void paintDialogue() {
     layoutParagraph(screenAnswer,fg(),line);
   }
   dialogueLines=line;
+  paintReplayButton();
   key(Width-113,230,46,29,"UP",dialogueOffset>0,1);
   key(Width-61,230,49,29,"DOWN",dialogueOffset+DialogueRows<line,1);
 }
@@ -112,15 +119,16 @@ void paintGear() {
 }
 
 void paintTimings(bool force=false) {
-  if (setupPage || audioPage || menuPage || chatPage) return;
+  if (setupPage || audioPage || menuPage || chatPage || musicPage || modelPage) return;
   static String shown[TimingCount];
   const char *names[]={"TOTAL","ASR","PREFILL","ANSWER","TTS+PCM","AUDIO"};
-  const uint32_t start=timingStart.load();
+  const uint32_t now=millis();
+  const bool recordingNow=state==Listen;
   for (int i=0;i<TimingCount;++i) {
-    int32_t ms=timings[i].load();
-    if (i==TotalTime && start && ms<0) ms=millis()-start;
-    String text=names[i];
-    if (i==PrefillTime && estimatedPrefill.load()) text+="~";
+    const bool recordCell=recordingNow && i==AsrTime;
+    const int32_t ms=recordingNow ? (recordCell ? int32_t(now-modeStart) : -1) : visibleTiming(i,now);
+    String text=recordCell ? "REC" : names[i];
+    if (!recordingNow && i==PrefillTime && estimatedPrefill.load()) text+="~";
     text += ms<0 ? "  --" : String("  ")+String(ms/1000.0f,1)+" s";
     if (!force && text==shown[i]) continue;
     shown[i]=text;
@@ -140,5 +148,5 @@ void pollDialogue() {
   dialogueReset=false;
   dialogueDirty.store(false);
   xSemaphoreGive(dialogueMutex);
-  if (!setupPage && !audioPage && !menuPage && !chatPage) paintDialogue();
+  if (!setupPage && !audioPage && !menuPage && !chatPage && !musicPage && !modelPage) paintDialogue();
 }

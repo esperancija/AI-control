@@ -1,0 +1,10 @@
+[Unit]
+Description=Read-only ESP32 display for seeMemory.sh
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/.local/share/es3c40p-monitor/model_monitor.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
