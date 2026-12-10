@@ -1,0 +1,2 @@
+[Service]
+EnvironmentFile=%h/audio-gateway/.hermes.env

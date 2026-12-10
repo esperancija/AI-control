@@ -1,0 +1,6 @@
+[submodule "upstream/llama.cpp"]
+	path = upstream/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
+[submodule "upstream/hermes-agent"]
+	path = upstream/hermes-agent
+	url = https://github.com/NousResearch/hermes-agent.git

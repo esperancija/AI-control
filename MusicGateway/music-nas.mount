@@ -1,0 +1,12 @@
+[Unit]
+Description=ES3C40P read-only music library
+After=network-online.target
+
+[Mount]
+What=//192.168.254.83/audio
+Where=/mnt/es3c40p-music
+Type=cifs
+Options=credentials=/home/bot/music-gateway/.smb,ro,nosuid,nodev,noexec,_netdev,uid=1000,gid=1000,file_mode=0440,dir_mode=0550
+
+[Install]
+WantedBy=remote-fs.target

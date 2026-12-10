@@ -1,0 +1,3 @@
+ModelMonitor/seeMemory.sh text eol=lf
+MusicGateway/music-nas.mount text eol=lf
+AudioGateway/agent.conf.example text eol=lf
